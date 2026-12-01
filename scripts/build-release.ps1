@@ -21,7 +21,14 @@ $stageDir = Join-Path $outRoot "stage-$Arch"
 $msixStage = Join-Path $outRoot "msix-$Arch"
 $buildCpp = Join-Path $outRoot "cpp-$Arch"
 
-New-Item -ItemType Directory -Path $outRoot, $stageDir, $msixStage, $buildCpp -Force | Out-Null
+New-Item -ItemType Directory -Path $outRoot -Force | Out-Null
+# Recreate the payload staging directories so files from a previous run can
+# never leak into the zip or the MSIX package.
+foreach ($dir in @($stageDir, $msixStage)) {
+    Remove-Item -Path $dir -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+}
+New-Item -ItemType Directory -Path $buildCpp -Force | Out-Null
 
 # 1. Build Go binary.
 Write-Host "Building lzfc.exe ($Arch, version $Version)..." -ForegroundColor Cyan
@@ -34,6 +41,7 @@ if ($LASTEXITCODE -ne 0) { throw "go build failed" }
 # 2. Build native C++ COM DLL (lzfc_shell.dll).
 Write-Host "Building lzfc_shell.dll ($Arch)..." -ForegroundColor Cyan
 $cmakeArch = if ($Arch -eq "arm64") { "ARM64" } else { "x64" }
+$manifestArch = if ($Arch -eq "arm64") { "arm64" } else { "x64" }
 $nativeSrc = Join-Path $repoRoot "internal\shell\native"
 $cmakeCmd = Get-Command "cmake.exe" -ErrorAction SilentlyContinue
 if ($cmakeCmd) {
@@ -61,21 +69,66 @@ if ($cmakeCmd) {
     throw "cmake.exe with Visual Studio ARM64 tools is required to build arm64 lzfc_shell.dll."
 }
 
-# 3. Stage Sparse MSIX manifest and assets.
+# 3. Stage Sparse MSIX manifest, assets, and binaries.
 $sparseSrc = Join-Path $repoRoot "internal\shell\sparse"
 Copy-Item (Join-Path $sparseSrc "lzfc.ico") (Join-Path $stageDir "lzfc.ico") -Force
-Copy-Item (Join-Path $sparseSrc "Assets") (Join-Path $stageDir "Assets") -Recurse -Force
-Copy-Item (Join-Path $sparseSrc "Assets") (Join-Path $msixStage "Assets") -Recurse -Force
+New-Item -ItemType Directory -Path (Join-Path $stageDir "Assets"), (Join-Path $msixStage "Assets") -Force | Out-Null
+Copy-Item (Join-Path $sparseSrc "Assets\*") (Join-Path $stageDir "Assets") -Recurse -Force
+Copy-Item (Join-Path $sparseSrc "Assets\*") (Join-Path $msixStage "Assets") -Recurse -Force
+
+# The manifest declares lzfc.exe as the Application Executable and
+# lzfc_shell.dll as the COM server path, so MakeAppx requires both files to be
+# present inside the MSIX payload. They are built into $stageDir above.
+foreach ($binary in @("lzfc.exe", "lzfc_shell.dll")) {
+    $binaryPath = Join-Path $stageDir $binary
+    if (-not (Test-Path $binaryPath)) { throw "Missing build output '$binaryPath' required by the MSIX manifest." }
+    Copy-Item $binaryPath (Join-Path $msixStage $binary) -Force
+}
 
 $msixVer = if ($Version -match '^\d+\.\d+\.\d+$') { "$Version.0" } else { "1.0.0.0" }
 $manifestXml = Get-Content (Join-Path $sparseSrc "AppxManifest.xml") -Raw
-$manifestXml = $manifestXml.Replace('ProcessorArchitecture="x64"', "ProcessorArchitecture=`"$cmakeArch`"")
+$manifestXml = $manifestXml.Replace('ProcessorArchitecture="x64"', "ProcessorArchitecture=`"$manifestArch`"")
 $manifestXml = $manifestXml.Replace('Version="1.0.0.0"', "Version=`"$msixVer`"")
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText((Join-Path $stageDir "AppxManifest.xml"), $manifestXml, $utf8NoBom)
 [System.IO.File]::WriteAllText((Join-Path $msixStage "AppxManifest.xml"), $manifestXml, $utf8NoBom)
 
-# 4. Pack and sign Sparse MSIX if Windows SDK tools are available.
+# 4. Verify every file referenced by the staged manifest before packing.
+function Assert-MsixPayload {
+    param(
+        [Parameter(Mandatory = $true)][string]$ManifestPath,
+        [Parameter(Mandatory = $true)][string]$StageRoot
+    )
+
+    [xml]$manifest = Get-Content -LiteralPath $ManifestPath -Raw
+
+    $referenced = @()
+    $referenced += $manifest.SelectNodes("//@*") |
+        Where-Object { $_.Name -eq "Executable" -or $_.Name -like "*Logo" } |
+        ForEach-Object { $_.Value }
+    $referenced += $manifest.SelectNodes("//*[local-name()='Logo']") | ForEach-Object { $_.InnerText }
+    $referenced += $manifest.SelectNodes("//*[local-name()='Class']/@Path") | ForEach-Object { $_.Value }
+    $referenced = $referenced | Where-Object { $_ } | Sort-Object -Unique
+
+    $missing = @()
+    foreach ($relative in $referenced) {
+        $normalized = $relative -replace '[\\/]', [System.IO.Path]::DirectorySeparatorChar
+        $candidate = Join-Path $StageRoot $normalized
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            $missing += $relative
+        }
+    }
+
+    if ($missing.Count -gt 0) {
+        throw "MSIX staging validation failed for '$StageRoot'. Manifest references missing file(s): $($missing -join ', ')."
+    }
+
+    Write-Host "MSIX staging validation passed ($($referenced.Count) manifest-referenced file(s) present)." -ForegroundColor DarkGray
+}
+
+Assert-MsixPayload -ManifestPath (Join-Path $msixStage "AppxManifest.xml") -StageRoot $msixStage
+
+# 5. Pack and sign Sparse MSIX if Windows SDK tools are available.
 $makeAppx = Get-Command "makeappx.exe" -ErrorAction SilentlyContinue
 if (-not $makeAppx) {
     $kitRoot = "C:\Program Files (x86)\Windows Kits\10\bin"
@@ -115,7 +168,7 @@ if ($makeAppx) {
     Write-Warning "makeappx.exe not found; skipping lzfc.msix creation (Developer Mode manifest registration still included)."
 }
 
-# 5. Create zip archive and update SHA256SUMS.txt.
+# 6. Create zip archive and update SHA256SUMS.txt.
 $zipName = "lzfc-windows-$Arch.zip"
 $zipPath = Join-Path $outRoot $zipName
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
@@ -124,8 +177,8 @@ Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -Comp
 $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $sumsFile = Join-Path $outRoot "SHA256SUMS.txt"
 $existing = if (Test-Path $sumsFile) {
-    Get-Content $sumsFile | Where-Object { $_ -notmatch "\s+$zipName$" }
+    @(Get-Content $sumsFile | Where-Object { $_ -notmatch "\s+$zipName$" })
 } else { @() }
-($existing + "$hash  $zipName") | Set-Content -Path $sumsFile -Encoding Ascii
+@($existing) + "$hash  $zipName" | Set-Content -Path $sumsFile -Encoding Ascii
 
 Write-Host "Built $zipPath (SHA256: $hash)" -ForegroundColor Green
