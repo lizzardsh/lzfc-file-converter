@@ -1,0 +1,7 @@
+dist/
+*.exe
+*.dll
+*.msix
+*.pfx
+*.cer
+*.zip
